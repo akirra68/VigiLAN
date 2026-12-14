@@ -86,7 +86,7 @@ All control and telemetry payloads are UTF-8 encoded JSON objects. TCP payloads 
 Clone the repository and install the required dependency on both the monitoring server and managed client nodes:
 
 ```bash
-git clone https://github.com/farrelakiela/VigiLAN.git
+git clone https://github.com/akirra68/VigiLAN.git
 cd VigiLAN
 pip install -r requirements.txt
 ```
