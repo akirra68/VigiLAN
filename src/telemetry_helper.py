@@ -13,7 +13,8 @@ from typing import Any, Dict, List, Tuple
 
 import psutil
 
-DEFAULT_LOG_PATH = os.path.join("logs", "lab_telemetry_log.csv")
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_LOG_PATH = os.path.join(BASE_DIR, "logs", "lab_telemetry_log.csv")
 
 CSV_HEADERS = [
     "timestamp",

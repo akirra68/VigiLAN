@@ -48,17 +48,17 @@
 
 ```text
 VigiLAN/
-├── protocol.py           # Wire protocol constants, 4-byte TCP framing, and MAC utilities
-├── server.py             # Multithreaded TCP/UDP listener, watchdog monitor, and CLI console
-├── client.py             # Node registration agent, UDP telemetry emitter, and alert listener
-├── telemetry_helper.py   # Host resource sampler (psutil) and CSV audit log writer
-├── requirements.txt      # Python package dependencies
+├── src/protocol.py           # Wire protocol constants, 4-byte TCP framing, and MAC utilities
+├── src/server.py             # Multithreaded TCP/UDP listener, watchdog monitor, and CLI console
+├── src/client.py             # Node registration agent, UDP telemetry emitter, and alert listener
+├── src/telemetry_helper.py   # Host resource sampler (psutil) and CSV audit log writer
+├── requirements.txt          # Python package dependencies
 ├── docs/
-│   └── DEPLOYMENT.md     # Physical LAN topologies, Dual-Subnet vs. L2 Bridge & Firewall guide
+│   └── DEPLOYMENT.md         # Physical LAN topologies, Dual-Subnet vs. L2 Bridge & Firewall guide
 ├── logs/
-│   └── .gitkeep          # Directory for local CSV telemetry audit logs
-├── .gitignore            # Excludes bytecode, virtual environments, PCAP captures, and CSV logs
-└── LICENSE               # MIT License
+│   └── .gitkeep              # Directory for local CSV telemetry audit logs
+├── .gitignore                # Excludes bytecode, virtual environments, PCAP captures, and CSV logs
+└── LICENSE                   # MIT License
 ```
 
 ---
@@ -86,7 +86,7 @@ All control and telemetry payloads are UTF-8 encoded JSON objects. TCP payloads 
 Clone the repository and install the required dependency on both the monitoring server and managed client nodes:
 
 ```bash
-git clone https://github.com/farrelakiela/VigiLAN.git
+git clone https://github.com/akirra68/VigiLAN.git
 cd VigiLAN
 pip install -r requirements.txt
 ```
@@ -95,14 +95,14 @@ pip install -r requirements.txt
 Start the server on the host machine. The server binds to `0.0.0.0` on TCP port `5050` and UDP port `5051`, accepting connections across all active LAN interfaces:
 
 ```bash
-python server.py
+python src/server.py
 ```
 
 ### 4. Running a Managed Node Agent (`client.py`)
 Specify the target server IP address and unique node identifier via CLI flags, then launch the agent:
 
 ```bash
-python client.py --server 192.168.10.1 --id NODE-01
+python src/client.py --server 192.168.10.1 --id NODE-01
 ```
 
 ---

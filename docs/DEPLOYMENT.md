@@ -13,10 +13,10 @@ Because `server.py` binds to `0.0.0.0`, it listens simultaneously across separat
 
 | Host / Interface | Hostname | IPv4 Address | Subnet Mask | Agent Launch Command |
 | :--- | :--- | :--- | :--- | :--- |
-| Server (Onboard RJ45) | `PC-SERVER` | `192.168.10.1` | `255.255.255.0` | `python server.py` |
+| Server (Onboard RJ45) | `PC-SERVER` | `192.168.10.1` | `255.255.255.0` | `python src/server.py` |
 | Server (USB-to-LAN) | `PC-SERVER` | `192.168.20.1` | `255.255.255.0` | *(handled automatically via 0.0.0.0)* |
-| Workstation 1 | `NODE-01` | `192.168.10.2` | `255.255.255.0` | `python client.py --server 192.168.10.1 --id NODE-01` |
-| Workstation 2 | `NODE-02` | `192.168.20.2` | `255.255.255.0` | `python client.py --server 192.168.20.1 --id NODE-02` |
+| Workstation 1 | `NODE-01` | `192.168.10.2` | `255.255.255.0` | `python src/client.py --server 192.168.10.1 --id NODE-01` |
+| Workstation 2 | `NODE-02` | `192.168.20.2` | `255.255.255.0` | `python src/client.py --server 192.168.20.1 --id NODE-02` |
 
 ### Option B — Windows Layer-2 Network Bridge (Single `192.168.10.0/24` Subnet)
 Use this option when all nodes must reside within the same Layer-2 broadcast domain:
