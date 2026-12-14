@@ -1,0 +1,23 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE & Editor settings
+.vscode/
+.idea/
+*.swp
+
+# Runtime telemetry CSV logs & packet captures
+logs/*.csv
+*.pcap
+*.pcapng
+
+# OS generated files
+.DS_Store
+Thumbs.db
