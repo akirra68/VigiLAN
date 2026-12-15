@@ -92,28 +92,78 @@ pip install -r requirements.txt
 ```
 
 ### 3. Running the Central Monitor (`server.py`)
-Start the server on the host machine. The server binds to `0.0.0.0` on TCP port `5050` and UDP port `5051`, accepting connections across all active LAN interfaces:
+Always start the server first on the host machine. The server binds to `0.0.0.0` on TCP port `5050` and UDP port `5051`, accepting connections across all active LAN interfaces:
 
 ```bash
 python src/server.py
 ```
 
 ### 4. Running a Managed Node Agent (`client.py`)
-Specify the target server IP address and unique node identifier via CLI flags, then launch the agent:
+Once the server is running, launch the client agent on each workstation with the target `SERVER_IP` (`--server`) and unique node ID (`--id`, e.g., `NODE-01` or `PC-LAB-01`):
 
 ```bash
 python src/client.py --server 192.168.10.1 --id NODE-01
 ```
 
+* **Local CSV Audit Log:** Every 3-second telemetry sample is automatically appended to `logs/lab_telemetry_log.csv` with columns `timestamp, client_id, cpu_percent, ram_percent, up_kbps, down_kbps, established_tcp, active_apps`. Pass `--no-csv` to disable local CSV logging.
+* **Local Loopback Smoke Test (Dev Only):** To verify dependencies before physical LAN testing, run `server.py` and `python src/client.py --server 127.0.0.1 --id NODE-01` on the same machine.
+
 ---
 
 ## Network Topologies & Deployment
 
-VigiLAN supports standard switch-based LANs as well as **switchless direct-link deployments** using USB-to-Ethernet adapters:
-* **Option A — Multi-Subnet Direct Binding (Recommended):** Assign separate `/24` subnets per server NIC (e.g., `192.168.10.1/24` on onboard RJ45 and `192.168.20.1/24` on USB-to-Ethernet). Because `server.py` binds to `0.0.0.0`, nodes across distinct subnets report into a single unified dashboard without Layer-2 bridging overhead.
-* **Option B — OS Layer-2 Network Bridge:** Combine multiple physical Ethernet interfaces into a single unified `192.168.10.0/24` broadcast domain via OS network bridging.
+VigiLAN supports standard switch-based LANs as well as **switchless direct-link deployments** using UTP cables and USB-to-Ethernet adapters. Choose **Package V1** or **Package V2** based on available hardware on test day (disable Wi-Fi on all hosts and set Ethernet profiles to **Private**).
 
-See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for complete IP addressing tables, firewall rules, and multi-node wiring diagrams.
+### Package V1: 1 Server + 2 Clients (3 Laptops, 2 UTP Cables, 1 USB-to-LAN on Server)
+
+#### Option A: Dual-Subnet Direct Binding (Recommended)
+`server.py` binds to `0.0.0.0`, so both server NICs are listened on simultaneously without OS bridging.
+
+| Node / Interface | Static IPv4 | Subnet Mask | Target `SERVER_IP` | Launch Command |
+| :--- | :--- | :--- | :--- | :--- |
+| Server (Onboard RJ45) | `192.168.10.1` | `255.255.255.0` | - | `python src/server.py` |
+| Server (USB-to-LAN) | `192.168.20.1` | `255.255.255.0` | - | *(handled automatically via `0.0.0.0`)* |
+| Client 1 (`NODE-01` / `PC-LAB-01`) | `192.168.10.2` | `255.255.255.0` | `192.168.10.1` | `python src/client.py --server 192.168.10.1 --id NODE-01` |
+| Client 2 (`NODE-02` / `PC-LAB-02`) | `192.168.20.2` | `255.255.255.0` | `192.168.20.1` | `python src/client.py --server 192.168.20.1 --id NODE-02` |
+
+#### Option B: Windows Layer-2 Network Bridge (Single `192.168.10.0/24` Subnet)
+Select both Ethernet adapters in `ncpa.cpl` on the server, click **Bridge Connections**, and assign `192.168.10.1` to the virtual **Network Bridge** adapter.
+
+| Node / Interface | Static IPv4 | Subnet Mask | Target `SERVER_IP` | Launch Command |
+| :--- | :--- | :--- | :--- | :--- |
+| Server (`Network Bridge`) | `192.168.10.1` | `255.255.255.0` | - | `python src/server.py` |
+| Client 1 (`NODE-01` / `PC-LAB-01`) | `192.168.10.2` | `255.255.255.0` | `192.168.10.1` | `python src/client.py --server 192.168.10.1 --id NODE-01` |
+| Client 2 (`NODE-02` / `PC-LAB-02`) | `192.168.10.3` | `255.255.255.0` | `192.168.10.1` | `python src/client.py --server 192.168.10.1 --id NODE-02` |
+
+### Package V2: 1 Server + 3 Clients (4 Laptops, 3 UTP Cables, 2 USB-to-LAN Adapters)
+
+#### Variant 1: Star 3-Client (Both USB-to-LAN Adapters on Server)
+
+| Node / Interface | Option A (Triple-Subnet) | Option B (Server Bridge) | Launch Command (Option A / Option B) |
+| :--- | :--- | :--- | :--- |
+| Server (RJ45 + 2x USB-LAN) | `.10.1`, `.20.1`, `.30.1` (`/24`) | `192.168.10.1/24` (Bridge) | `python src/server.py` |
+| Client 1 (`NODE-01` / `PC-LAB-01`) | `192.168.10.2/24` | `192.168.10.2/24` | `python src/client.py --server 192.168.10.1 --id NODE-01` |
+| Client 2 (`NODE-02` / `PC-LAB-02`) | `192.168.20.2/24` | `192.168.10.3/24` | Opt A: `--server 192.168.20.1` / Opt B: `--server 192.168.10.1` (`--id NODE-02`) |
+| Client 3 (`NODE-03` / `PC-LAB-03`) | `192.168.30.2/24` | `192.168.10.4/24` | Opt A: `--server 192.168.30.1` / Opt B: `--server 192.168.10.1` (`--id NODE-03`) |
+
+#### Variant 2: Hybrid Star-Chain (1 Adapter on Server, 1 Adapter on Client 1)
+Bridge both server NICs (`192.168.10.1/24`) and bridge both NICs on Client 1 (`192.168.10.2/24`) so traffic from Client 3 forwards through Client 1 to the server:
+
+```bash
+# Server (Network Bridge: 192.168.10.1/24)
+python src/server.py
+
+# Client 1 (Network Bridge: 192.168.10.2/24)
+python src/client.py --server 192.168.10.1 --id NODE-01
+
+# Client 2 (Static IP: 192.168.10.3/24)
+python src/client.py --server 192.168.10.1 --id NODE-02
+
+# Client 3 (Static IP: 192.168.10.4/24, wired to Client 1's USB-to-LAN)
+python src/client.py --server 192.168.10.1 --id NODE-03
+```
+
+See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for Windows Firewall Private-profile commands, bridge driver troubleshooting (`netsh bridge`), and pre-flight `ping` checks.
 
 ---
 
