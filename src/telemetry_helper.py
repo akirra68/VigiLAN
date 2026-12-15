@@ -1,37 +1,18 @@
-"""Host telemetry sampling and CSV audit logging for VigiLAN agents.
+"""
+telemetry_helper.py — VigiLAN Host System Metrics Collector & CSV Audit Logger.
 
-Collects workstation CPU, memory, network throughput, established TCP
-connections, and top user-space applications through ``psutil``, then
-persists each snapshot to ``logs/lab_telemetry_log.csv``.
-
-Implementation Notes:
-    CPU Sampling:
-        The first call to ``collect_system_metrics`` measures a 100 ms
-        window so the initial record reflects actual load rather than
-        0.0%. Subsequent calls are non-blocking.
-    Network Throughput:
-        Upload and download rates (kbps) are computed from
-        ``time.monotonic()`` byte-counter deltas. The baseline call and
-        intervals shorter than ``MIN_NET_SAMPLE_INTERVAL`` return 0.0 to
-        avoid startup spikes; counter resets clamp to 0.0.
-    Process Ranking:
-        ``_collect_top_apps`` restricts enumeration to the active user
-        session, excludes OS shell hosts and system daemons defined in
-        ``IGNORED_PROCESSES``, and aggregates RSS memory by lowercase
-        executable name so multi-process applications rank accurately.
-    CSV Persistence:
-        ``append_telemetry_csv`` guards writes with ``_csv_lock``,
-        creates missing parent directories, writes ``CSV_HEADERS`` only
-        for new or empty files, and formats ``active_apps`` as a
-        semicolon-delimited string.
+Extracts real-time CPU, memory, network throughput, active TCP socket count,
+and foreground user-space GUI applications using `psutil` and Win32 APIs,
+then persists telemetry records to a structured CSV audit log.
 """
 
 from collections import defaultdict
 import csv
-import getpass
+import ctypes
 import os
 import threading
 import time
+from ctypes import wintypes
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -53,62 +34,22 @@ CSV_HEADERS = [
     "active_apps",
 ]
 
-IGNORED_PROCESSES = frozenset(
-    {
-        "system idle process",
-        "system",
-        "registry",
-        "memcompression",
-        "memory compression",
-        "smss.exe",
-        "csrss.exe",
-        "wininit.exe",
-        "winlogon.exe",
-        "services.exe",
-        "lsass.exe",
-        "lsaiso.exe",
-        "svchost.exe",
-        "fontdrvhost.exe",
-        "dwm.exe",
-        "sihost.exe",
-        "taskhostw.exe",
-        "ctfmon.exe",
-        "conhost.exe",
-        "openconsole.exe",
-        "dllhost.exe",
-        "spoolsv.exe",
-        "audiodg.exe",
-        "wmiprvse.exe",
-        "wudfhost.exe",
-        "dashost.exe",
-        "explorer.exe",
-        "runtimebroker.exe",
-        "applicationframehost.exe",
-        "systemsettingsbroker.exe",
-        "searchhost.exe",
-        "searchindexer.exe",
-        "searchapp.exe",
-        "startmenuexperiencehost.exe",
-        "shellexperiencehost.exe",
-        "textinputhost.exe",
-        "backgroundtaskhost.exe",
-        "widgets.exe",
-        "widgetservice.exe",
-        "phoneexperiencehost.exe",
-        "lockapp.exe",
-        "securityhealthservice.exe",
-        "securityhealthsystray.exe",
-        "msmpeng.exe",
-        "nissrv.exe",
-        "mpdefendercoreservice.exe",
-        "smartscreen.exe",
-        "msedgewebview2.exe",
-        "trustedinstaller.exe",
-        "tiworker.exe",
-        "systemd",
-        "kthreadd",
-        "launchd",
-    }
+# Built-in Windows shell/overlay executables that should not be reported as user apps
+WINDOWS_SHELL_EXCLUSIONS = {
+    "TextInputHost.exe",
+    "ShellExperienceHost.exe",
+    "StartMenuExperienceHost.exe",
+    "SearchHost.exe",
+    "SystemSettings.exe",
+    "LockApp.exe",
+    "Widgets.exe",
+}
+
+# State cache for calculating delta network throughput (kbps)
+_prev_net_counters: Tuple[float, int, int] = (
+    time.time(),
+    psutil.net_io_counters().bytes_sent,
+    psutil.net_io_counters().bytes_recv,
 )
 
 _metrics_lock = threading.Lock()
@@ -116,6 +57,73 @@ _csv_lock = threading.Lock()
 _prev_net_counters: Optional[Tuple[float, int, int]] = None
 _cpu_primed = False
 
+def get_visible_user_apps(limit: int = 5) -> List[str]:
+    """Enumerate visible top-level GUI windows to identify active user applications."""
+    if os.name != "nt":
+        # Fallback for Linux/macOS environments
+        apps: List[str] = []
+        for proc in psutil.process_iter(["name"]):
+            try:
+                name = proc.info.get("name")
+                if name and name not in apps:
+                    apps.append(name)
+                if len(apps) >= limit:
+                    break
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return apps
+
+    user32 = ctypes.windll.user32
+    visible_apps: List[str] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def enum_callback(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+
+        title_len = user32.GetWindowTextLengthW(hwnd)
+        if title_len == 0:
+            return True
+
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return True
+
+        try:
+            proc_name = psutil.Process(pid.value).name()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            return True
+
+        if proc_name in WINDOWS_SHELL_EXCLUSIONS:
+            return True
+
+        # Resolve UWP / Microsoft Store app window titles (e.g., WhatsApp)
+        if proc_name == "ApplicationFrameHost.exe":
+            title_buf = ctypes.create_unicode_buffer(title_len + 1)
+            user32.GetWindowTextW(hwnd, title_buf, title_len + 1)
+            label = f"{title_buf.value} (UWP)" if title_buf.value else proc_name
+        else:
+            label = proc_name
+
+        if label not in visible_apps:
+            visible_apps.append(label)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(enum_callback), 0)
+    return visible_apps[:limit]
+
+
+def collect_system_metrics(client_id: str) -> Dict[str, Any]:
+    """Sample current workstation performance metrics and return a telemetry dict.
+
+    TODO (Module Owner - Telemetry & Data Logging):
+    1. Refine `WINDOWS_SHELL_EXCLUSIONS` if additional system overlays appear during
+       testing, and optionally prioritize apps by memory/CPU usage.
+    2. Verify network delta throughput calculation (`up_kbps`, `down_kbps`) across
+       multiple intervals so spikes on first sample are smoothed accurately.
+    """
+    global _prev_net_counters
 
 def _sample_network_kbps() -> Tuple[float, float]:
     global _prev_net_counters
@@ -197,7 +205,8 @@ def collect_system_metrics(client_id: str) -> Dict[str, Any]:
     except (psutil.AccessDenied, psutil.NoSuchProcess):
         established_count = -1
 
-    top_apps = _collect_top_apps(TOP_APPS_LIMIT)
+    # 4. Collect foreground user-space GUI applications
+    seen_apps = get_visible_user_apps(limit=5)
 
     return {
         "type": "TELEMETRY",
@@ -214,26 +223,30 @@ def collect_system_metrics(client_id: str) -> Dict[str, Any]:
 def append_telemetry_csv(
     telemetry: Dict[str, Any], filepath: str = DEFAULT_LOG_PATH
 ) -> None:
-    parent_dir = os.path.dirname(filepath)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
+    """Append a single telemetry snapshot to a structured CSV audit file.
 
-    apps = telemetry.get("apps") or []
-    row = [
-        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        telemetry.get("client_id", "UNKNOWN"),
-        telemetry.get("cpu", 0.0),
-        telemetry.get("ram", 0.0),
-        telemetry.get("up_kbps", 0.0),
-        telemetry.get("down_kbps", 0.0),
-        telemetry.get("established", 0),
-        "; ".join(str(app) for app in apps),
-    ]
+    TODO (Module Owner - Telemetry & Data Logging):
+    - Ensure parent directories exist automatically (`os.makedirs`).
+    - Write CSV header row only when creating a new/empty file.
+    - Format `active_apps` list cleanly (e.g. semicolon-separated string).
+    """
+    os.makedirs(os.path.dirname(filepath) or ".", exist_ok=True)
+    file_exists = os.path.isfile(filepath) and os.path.getsize(filepath) > 0
 
-    with _csv_lock:
-        needs_header = not os.path.isfile(filepath) or os.path.getsize(filepath) == 0
-        with open(filepath, mode="a", newline="", encoding="utf-8") as csv_file:
-            writer = csv.writer(csv_file)
-            if needs_header:
-                writer.writerow(CSV_HEADERS)
-            writer.writerow(row)
+    with open(filepath, mode="a", newline="", encoding="utf-8") as csv_file:
+        writer = csv.writer(csv_file)
+        if not file_exists:
+            writer.writerow(CSV_HEADERS)
+
+        writer.writerow(
+            [
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                telemetry.get("client_id", "UNKNOWN"),
+                telemetry.get("cpu", 0.0),
+                telemetry.get("ram", 0.0),
+                telemetry.get("up_kbps", 0.0),
+                telemetry.get("down_kbps", 0.0),
+                telemetry.get("established", 0),
+                "; ".join(telemetry.get("apps", [])),
+            ]
+        )

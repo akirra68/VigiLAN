@@ -3,7 +3,7 @@ server.py — Central VigiLAN Multithreaded Monitoring Server.
 
 Manages concurrent TCP control channels (node registration & alert dispatch),
 a connectionless UDP telemetry listener, an automated heartbeat watchdog thread,
-and an interactive CLI management console.
+and a live auto-refreshing CLI management console.
 """
 
 import json
@@ -13,6 +13,9 @@ import threading
 import time
 from datetime import datetime
 from typing import Any, Dict
+
+if os.name == "nt":
+    import msvcrt
 
 from protocol import (
     TCP_PORT,
@@ -25,6 +28,7 @@ from protocol import (
 )
 
 HOST_BIND = "0.0.0.0"
+REFRESH_INTERVAL = 2.0  # Auto-refresh dashboard every 2 seconds
 
 # Shared state registry protected by `registry_lock`
 clients_registry: Dict[str, Dict[str, Any]] = {}
@@ -191,7 +195,7 @@ def render_dashboard() -> None:
     os.system("cls" if os.name == "nt" else "clear")
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print("=" * 105)
-    print(f"  VigiLAN CENTRAL MONITOR  |  TCP:{TCP_PORT} UDP:{UDP_PORT}  |  Snapshot: {now_str}")
+    print(f"  VigiLAN CENTRAL MONITOR  |  TCP:{TCP_PORT} UDP:{UDP_PORT}  |  Snapshot: {now_str} (Auto-Refresh 2s)")
     print("=" * 105)
     header = (
         f"{'NODE ID':<12} {'IP ADDRESS':<15} {'STATUS':<22} "
@@ -214,26 +218,54 @@ def render_dashboard() -> None:
                 )
 
     print("=" * 105)
-    print("Commands: [Enter] Refresh Table | [1] Broadcast Alert | [2] Unicast Alert | [0] Exit")
+    print("Commands: [1] Broadcast Alert | [2] Unicast Alert | [0] Exit")
+
+
+def _wait_for_keypress(timeout: float) -> str:
+    """Wait up to `timeout` seconds for a single key press without blocking auto-refresh."""
+    if os.name == "nt":
+        deadline = time.time() + timeout
+        while time.time() < deadline and not shutdown_event.is_set():
+            if msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                # Ignore extended special keys (arrows, F-keys)
+                if ch in ("\x00", "\xe0"):
+                    msvcrt.getwch()
+                    continue
+                return ch.strip()
+            time.sleep(0.05)
+        return ""
+    else:
+        import select
+        import sys
+
+        rlist, _, _ = select.select([sys.stdin], [], [], timeout)
+        if rlist:
+            return sys.stdin.readline().strip()
+        return ""
 
 
 def cli_control_loop() -> None:
-    """Interactive operator menu for refreshing view and dispatching alerts."""
+    """Interactive operator menu with non-blocking 2-second auto-refresh."""
     while not shutdown_event.is_set():
         render_dashboard()
+        print("\nPress [1], [2], or [0] > ", end="", flush=True)
+
         try:
-            choice = input("\nSelect action > ").strip()
-        except (EOFError, KeyboardInterrupt):
+            choice = _wait_for_keypress(REFRESH_INTERVAL)
+        except KeyboardInterrupt:
             shutdown_event.set()
             break
 
         if choice == "1":
+            print("1")
             msg = input("Broadcast alert message: ").strip()
             if msg:
                 count = dispatch_alert(msg, target_id="ALL")
                 print(f"[OK] Broadcast delivered to {count} active node(s).")
                 time.sleep(1.2)
         elif choice == "2":
+            print("2")
             target = input("Target Node ID (e.g., NODE-01): ").strip()
             msg = input(f"Alert message for {target}: ").strip()
             if target and msg:
@@ -244,7 +276,7 @@ def cli_control_loop() -> None:
                     print(f"[WARN] Node '{target}' is offline or not registered.")
                 time.sleep(1.2)
         elif choice == "0":
-            print("Shutting down VigiLAN Server...")
+            print("0\nShutting down VigiLAN Server...")
             shutdown_event.set()
             break
 
