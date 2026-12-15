@@ -1,9 +1,9 @@
 """
 server.py — Central VigiLAN Multithreaded Monitoring Server.
 
-Manages concurrent TCP control channels (node registration & alert dispatch),
-a connectionless UDP telemetry listener, an automated heartbeat watchdog thread,
-and an auto-refreshing CLI management console.
+Manages concurrent TCP control channels (node registration, USB insertion events,
+and alert dispatch), a connectionless UDP telemetry listener, an automated
+heartbeat watchdog thread, and an auto-refreshing CLI management console.
 """
 
 import json
@@ -12,8 +12,9 @@ import socket
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Deque, Dict, List
 
 if sys.platform == "win32":
     import msvcrt
@@ -30,12 +31,13 @@ from protocol import (
 
 HOST_BIND = "0.0.0.0"
 AUTO_REFRESH_INTERVAL = 2.0
-TABLE_WIDTH = 116
-APPS_COL_INDENT = 82
+TABLE_WIDTH = 124
+APPS_COL_INDENT = 86
 MAX_TERMINAL_APPS = 5
 
 # Shared state registry protected by `registry_lock`
 clients_registry: Dict[str, Dict[str, Any]] = {}
+security_events: Deque[str] = deque(maxlen=3)
 registry_lock = threading.Lock()
 shutdown_event = threading.Event()
 
@@ -64,6 +66,7 @@ def handle_tcp_client(conn: socket.socket, addr: tuple) -> None:
                 "down_kbps": 0.0,
                 "established": 0,
                 "apps": [],
+                "usb_drives": [],
             }
 
         send_tcp_json(
@@ -71,18 +74,31 @@ def handle_tcp_client(conn: socket.socket, addr: tuple) -> None:
             {"type": "ACK", "message": f"Registered {registered_id} on VigiLAN Server"},
         )
 
-        # Keep TCP socket open to detect disconnect or receive future client control frames
+        # Keep TCP socket open to detect disconnect or receive USB security events
         while not shutdown_event.is_set():
             data = recv_tcp_json(conn)
             if data is None:
                 break
+
+            if data.get("type") == "USB_EVENT":
+                drives = data.get("drives", [])
+                ts = datetime.now().strftime("%H:%M:%S")
+                if drives:
+                    with registry_lock:
+                        security_events.append(
+                            f"[{ts}] {registered_id} ({addr[0]}) plugged in: {', '.join(drives)}"
+                        )
+                        if registered_id in clients_registry:
+                            existing = clients_registry[registered_id].get("usb_drives", [])
+                            merged = list(dict.fromkeys(existing + drives))
+                            clients_registry[registered_id]["usb_drives"] = merged
     except (ConnectionResetError, OSError, ValueError):
         pass
     finally:
         if registered_id:
             with registry_lock:
                 if registered_id in clients_registry:
-                    clients_registry[registered_id]["status"] = "OFFLINE (DISCONNECTED)"
+                    clients_registry[registered_id]["status"] = "OFFLINE (DISC)"
                     clients_registry[registered_id]["tcp_conn"] = None
         conn.close()
 
@@ -143,6 +159,7 @@ def udp_telemetry_loop() -> None:
                     entry["down_kbps"] = payload.get("down_kbps", 0.0)
                     entry["established"] = payload.get("established", 0)
                     entry["apps"] = payload.get("apps", [])
+                    entry["usb_drives"] = payload.get("usb_drives", [])
             except (socket.timeout, json.JSONDecodeError, UnicodeDecodeError):
                 continue
 
@@ -188,23 +205,26 @@ def dispatch_alert(message: str, target_id: str = "ALL") -> int:
     return sent_count
 
 
-def _format_app_cell(app_label: str) -> str:
-    """Ensure a single app label fits cleanly within the ACTIVE APPS column width."""
+def _format_right_cell(label: str) -> str:
+    """Ensure a single app or USB label fits cleanly within the right column."""
     max_width = TABLE_WIDTH - APPS_COL_INDENT
-    if len(app_label) > max_width:
-        return app_label[: max_width - 3].rstrip() + "..."
-    return app_label
+    if len(label) > max_width:
+        return label[: max_width - 3].rstrip() + "..."
+    return label
 
 
 def render_dashboard() -> None:
-    """Render a formatted CLI telemetry table with 1 active app per row.
+    """Render a compact, auto-refreshing CLI telemetry table with 1 item per row.
 
     TODO (Module Owner - Server UI & QA):
     - Add summary counters in the header/footer (e.g. Total Online vs Offline nodes).
-    - Add visual status indicators or highlight rows when CPU/RAM exceeds 85%.
+    - Add visual warning markers when CPU/RAM exceeds 85%.
     """
     os.system("cls" if os.name == "nt" else "clear")
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_dt = datetime.now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    now_epoch = time.time()
+
     print("=" * TABLE_WIDTH)
     print(
         f"  VigiLAN CENTRAL MONITOR  |  TCP:{TCP_PORT} UDP:{UDP_PORT}  |  "
@@ -212,8 +232,9 @@ def render_dashboard() -> None:
     )
     print("=" * TABLE_WIDTH)
     header = (
-        f"{'NODE ID':<12} {'IP ADDRESS':<15} {'STATUS':<22} "
-        f"{'CPU%':>6} {'RAM%':>6} {'UP/DN (kbps)':>15} {'ACTIVE APPS'}"
+        f"{'NODE ID':<12} {'IP ADDRESS':<15} {'STATUS':<17} "
+        f"{'CPU%':>6} {'RAM%':>6} {'TCP':>4} {'UP/DN (kbps)':>14} {'AGE':>4} "
+        f"{'ACTIVE APPS'}"
     )
     print(header)
     print("-" * TABLE_WIDTH)
@@ -225,23 +246,45 @@ def render_dashboard() -> None:
             sorted_nodes = sorted(clients_registry.items())
             for idx, (cid, info) in enumerate(sorted_nodes):
                 net_str = f"{info.get('up_kbps', 0):.1f}/{info.get('down_kbps', 0):.1f}"
-                apps: List[str] = info.get("apps", [])[:MAX_TERMINAL_APPS]
-                first_app = _format_app_cell(apps[0]) if apps else "-"
+                age_sec = max(int(now_epoch - info.get("last_seen", now_epoch)), 0)
+                age_str = f"{age_sec}s"
+                tcp_est = info.get("established", 0)
+                mac_label = f"MAC: {info.get('mac', 'N/A')}"
 
+                # Place attached removable USB drives first so they are immediately visible
+                usb_items = [f"[{u}]" for u in info.get("usb_drives", [])]
+                app_items = info.get("apps", [])[:MAX_TERMINAL_APPS]
+                right_items: List[str] = usb_items + app_items
+
+                first_right = _format_right_cell(right_items[0]) if right_items else "-"
+                second_right = _format_right_cell(right_items[1]) if len(right_items) > 1 else ""
+
+                # Row 1: Primary node telemetry + first USB/app item
                 print(
-                    f"{cid:<12} {info.get('ip', '-'):<15} {info.get('status', '-'):<22} "
+                    f"{cid:<12} {info.get('ip', '-'):<15} {info.get('status', '-'):<17} "
                     f"{info.get('cpu', 0):>5.1f}% {info.get('ram', 0):>5.1f}% "
-                    f"{net_str:>15} {first_app}"
+                    f"{tcp_est:>4} {net_str:>14} {age_str:>4} {first_right}"
                 )
 
-                # Print remaining active apps vertically (1 app per row) aligned under ACTIVE APPS
-                for extra_app in apps[1:]:
-                    print(f"{' ' * APPS_COL_INDENT}{_format_app_cell(extra_app)}")
+                # Row 2: MAC address aligned on the left + second USB/app item on the right
+                print(f"{mac_label:<{APPS_COL_INDENT}}{second_right}")
+
+                # Row 3+: Remaining active apps vertically (1 item per row)
+                for extra_item in right_items[2:]:
+                    print(f"{' ' * APPS_COL_INDENT}{_format_right_cell(extra_item)}")
 
                 if idx < len(sorted_nodes) - 1:
                     print("-" * TABLE_WIDTH)
 
+        recent_usb = list(security_events)
+
     print("=" * TABLE_WIDTH)
+    if recent_usb:
+        print("  [USB SECURITY LOG]")
+        for ev in recent_usb:
+            print(f"   * {ev}")
+        print("-" * TABLE_WIDTH)
+
     print("Commands: [1] Broadcast Alert | [2] Unicast Alert | [0] Exit")
 
 
@@ -252,7 +295,6 @@ def _wait_for_command(timeout: float) -> str:
         while time.time() < deadline and not shutdown_event.is_set():
             if msvcrt.kbhit():
                 ch = msvcrt.getwch()
-                # Ignore extended function/arrow key prefixes
                 if ch in ("\x00", "\xe0"):
                     if msvcrt.kbhit():
                         msvcrt.getwch()
@@ -261,7 +303,6 @@ def _wait_for_command(timeout: float) -> str:
             time.sleep(0.1)
         return ""
 
-    # Fallback for Linux/macOS terminals
     try:
         return input().strip()
     except (EOFError, KeyboardInterrupt):

@@ -2,8 +2,9 @@
 telemetry_helper.py — VigiLAN Host System Metrics Collector & CSV Audit Logger.
 
 Extracts real-time CPU, memory, network throughput, active TCP socket count,
-and active foreground/visible user applications (including active browser tab
-titles) using `psutil` and Win32 APIs, and persists records to CSV.
+visible user applications (including active browser tab titles), and mounted
+removable USB storage devices using `psutil` and Win32 APIs, and persists
+records to a structured CSV audit log.
 """
 
 import csv
@@ -29,6 +30,7 @@ CSV_HEADERS = [
     "down_kbps",
     "established_tcp",
     "active_apps",
+    "usb_drives",
 ]
 
 # Windows shell host processes that should not be reported as user apps
@@ -63,7 +65,6 @@ _prev_net_counters: Tuple[float, int, int] = (
 
 def _format_window_label(proc_name: str, raw_title: str, max_title_len: int = 28) -> str:
     """Format executable name and window title into a concise monitoring label."""
-    # Remove zero-width spaces injected by Chromium/Edge titles
     clean_title = raw_title.replace("\u200b", "").strip()
     proc_lower = proc_name.lower()
 
@@ -88,13 +89,8 @@ def _format_window_label(proc_name: str, raw_title: str, max_title_len: int = 28
 
 
 def get_visible_user_apps(limit: int = 5) -> List[str]:
-    """Return visible top-level user applications in Z-order (foreground first).
-
-    For web browsers, includes the active tab's page title so lab administrators
-    can see which website or web app is currently open on the workstation.
-    """
+    """Return visible top-level user applications in Z-order (foreground first)."""
     if sys.platform != "win32":
-        # Fallback for Linux/macOS hosts
         seen: List[str] = []
         for proc in psutil.process_iter(["name"]):
             try:
@@ -150,6 +146,59 @@ def get_visible_user_apps(limit: int = 5) -> List[str]:
     return visible_apps[:limit]
 
 
+def get_connected_usb_drives() -> List[str]:
+    """Detect mounted removable USB storage drives (flash drives / external media)."""
+    usb_drives: List[str] = []
+    try:
+        partitions = psutil.disk_partitions(all=False)
+    except OSError:
+        return usb_drives
+
+    for part in partitions:
+        opts_lower = (part.opts or "").lower()
+        is_removable = "removable" in opts_lower
+
+        if not is_removable and sys.platform == "win32":
+            try:
+                drive_type = ctypes.windll.kernel32.GetDriveTypeW(
+                    ctypes.c_wchar_p(part.mountpoint)
+                )
+                # 2 == DRIVE_REMOVABLE
+                is_removable = drive_type == 2
+            except Exception:
+                is_removable = False
+
+        if not is_removable:
+            continue
+
+        drive_letter = part.mountpoint.rstrip("\\/")
+        vol_label = "NO_LABEL"
+
+        if sys.platform == "win32":
+            try:
+                vol_buf = ctypes.create_unicode_buffer(261)
+                ok = ctypes.windll.kernel32.GetVolumeInformationW(
+                    ctypes.c_wchar_p(part.mountpoint),
+                    vol_buf,
+                    261,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                )
+                if ok and vol_buf.value.strip():
+                    vol_label = vol_buf.value.strip()
+            except Exception:
+                pass
+
+        entry = f"USB {drive_letter} ({vol_label})"
+        if entry not in usb_drives:
+            usb_drives.append(entry)
+
+    return usb_drives
+
+
 def collect_system_metrics(client_id: str) -> Dict[str, Any]:
     """Sample current workstation performance metrics and return a telemetry dict."""
     global _prev_net_counters
@@ -177,8 +226,9 @@ def collect_system_metrics(client_id: str) -> Dict[str, Any]:
     except (psutil.AccessDenied, psutil.NoSuchProcess):
         established_count = -1
 
-    # 4. Collect visible user-facing apps & active browser tabs
+    # 4. Collect visible user-facing apps & mounted removable USB drives
     seen_apps = get_visible_user_apps(limit=5)
+    usb_drives = get_connected_usb_drives()
 
     return {
         "type": "TELEMETRY",
@@ -189,6 +239,7 @@ def collect_system_metrics(client_id: str) -> Dict[str, Any]:
         "down_kbps": max(down_kbps, 0.0),
         "established": established_count,
         "apps": seen_apps,
+        "usb_drives": usb_drives,
     }
 
 
@@ -197,6 +248,18 @@ def append_telemetry_csv(
 ) -> None:
     """Append a single telemetry snapshot to a structured CSV audit file."""
     os.makedirs(os.path.dirname(filepath) or ".", exist_ok=True)
+    expected_header = ",".join(CSV_HEADERS)
+
+    # Rotate older schema log file automatically if column layout changed
+    if os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
+        with open(filepath, mode="r", encoding="utf-8") as check_file:
+            first_line = check_file.readline().strip()
+        if first_line != expected_header:
+            legacy_path = filepath.replace(".csv", "_legacy.csv")
+            if os.path.exists(legacy_path):
+                os.remove(legacy_path)
+            os.rename(filepath, legacy_path)
+
     file_exists = os.path.isfile(filepath) and os.path.getsize(filepath) > 0
 
     with open(filepath, mode="a", newline="", encoding="utf-8") as csv_file:
@@ -214,5 +277,6 @@ def append_telemetry_csv(
                 telemetry.get("down_kbps", 0.0),
                 telemetry.get("established", 0),
                 "; ".join(telemetry.get("apps", [])),
+                "; ".join(telemetry.get("usb_drives", [])),
             ]
         )
