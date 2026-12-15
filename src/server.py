@@ -3,18 +3,19 @@ server.py — Central VigiLAN Multithreaded Monitoring Server.
 
 Manages concurrent TCP control channels (node registration & alert dispatch),
 a connectionless UDP telemetry listener, an automated heartbeat watchdog thread,
-and a live auto-refreshing CLI management console.
+and an auto-refreshing CLI management console.
 """
 
 import json
 import os
 import socket
+import sys
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any, Dict, List
 
-if os.name == "nt":
+if sys.platform == "win32":
     import msvcrt
 
 from protocol import (
@@ -28,7 +29,10 @@ from protocol import (
 )
 
 HOST_BIND = "0.0.0.0"
-REFRESH_INTERVAL = 2.0  # Auto-refresh dashboard every 2 seconds
+AUTO_REFRESH_INTERVAL = 2.0
+TABLE_WIDTH = 116
+APPS_COL_INDENT = 82
+MAX_TERMINAL_APPS = 5
 
 # Shared state registry protected by `registry_lock`
 clients_registry: Dict[str, Dict[str, Any]] = {}
@@ -184,78 +188,92 @@ def dispatch_alert(message: str, target_id: str = "ALL") -> int:
     return sent_count
 
 
+def _format_app_cell(app_label: str) -> str:
+    """Ensure a single app label fits cleanly within the ACTIVE APPS column width."""
+    max_width = TABLE_WIDTH - APPS_COL_INDENT
+    if len(app_label) > max_width:
+        return app_label[: max_width - 3].rstrip() + "..."
+    return app_label
+
+
 def render_dashboard() -> None:
-    """Render a formatted CLI telemetry table of all managed workstations.
+    """Render a formatted CLI telemetry table with 1 active app per row.
 
     TODO (Module Owner - Server UI & QA):
-    - Enhance column alignment, visual borders, and summary counters (Total Online/Offline).
-    - Truncate or wrap the active apps column gracefully so long process lists
-      do not break terminal line wrapping on 80-120 column consoles.
+    - Add summary counters in the header/footer (e.g. Total Online vs Offline nodes).
+    - Add visual status indicators or highlight rows when CPU/RAM exceeds 85%.
     """
     os.system("cls" if os.name == "nt" else "clear")
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print("=" * 105)
-    print(f"  VigiLAN CENTRAL MONITOR  |  TCP:{TCP_PORT} UDP:{UDP_PORT}  |  Snapshot: {now_str} (Auto-Refresh 2s)")
-    print("=" * 105)
+    print("=" * TABLE_WIDTH)
+    print(
+        f"  VigiLAN CENTRAL MONITOR  |  TCP:{TCP_PORT} UDP:{UDP_PORT}  |  "
+        f"Snapshot: {now_str} (Auto-Refresh {int(AUTO_REFRESH_INTERVAL)}s)"
+    )
+    print("=" * TABLE_WIDTH)
     header = (
         f"{'NODE ID':<12} {'IP ADDRESS':<15} {'STATUS':<22} "
         f"{'CPU%':>6} {'RAM%':>6} {'UP/DN (kbps)':>15} {'ACTIVE APPS'}"
     )
     print(header)
-    print("-" * 105)
+    print("-" * TABLE_WIDTH)
 
     with registry_lock:
         if not clients_registry:
             print("  [Waiting for workstation agents to register...]")
         else:
-            for cid, info in sorted(clients_registry.items()):
+            sorted_nodes = sorted(clients_registry.items())
+            for idx, (cid, info) in enumerate(sorted_nodes):
                 net_str = f"{info.get('up_kbps', 0):.1f}/{info.get('down_kbps', 0):.1f}"
-                apps_str = ", ".join(info.get("apps", [])[:3]) or "-"
+                apps: List[str] = info.get("apps", [])[:MAX_TERMINAL_APPS]
+                first_app = _format_app_cell(apps[0]) if apps else "-"
+
                 print(
                     f"{cid:<12} {info.get('ip', '-'):<15} {info.get('status', '-'):<22} "
                     f"{info.get('cpu', 0):>5.1f}% {info.get('ram', 0):>5.1f}% "
-                    f"{net_str:>15} {apps_str}"
+                    f"{net_str:>15} {first_app}"
                 )
 
-    print("=" * 105)
+                # Print remaining active apps vertically (1 app per row) aligned under ACTIVE APPS
+                for extra_app in apps[1:]:
+                    print(f"{' ' * APPS_COL_INDENT}{_format_app_cell(extra_app)}")
+
+                if idx < len(sorted_nodes) - 1:
+                    print("-" * TABLE_WIDTH)
+
+    print("=" * TABLE_WIDTH)
     print("Commands: [1] Broadcast Alert | [2] Unicast Alert | [0] Exit")
 
 
-def _wait_for_keypress(timeout: float) -> str:
-    """Wait up to `timeout` seconds for a single key press without blocking auto-refresh."""
-    if os.name == "nt":
+def _wait_for_command(timeout: float) -> str:
+    """Wait up to `timeout` seconds for a single keypress without blocking refresh."""
+    if sys.platform == "win32":
         deadline = time.time() + timeout
         while time.time() < deadline and not shutdown_event.is_set():
             if msvcrt.kbhit():
                 ch = msvcrt.getwch()
-                # Ignore extended special keys (arrows, F-keys)
+                # Ignore extended function/arrow key prefixes
                 if ch in ("\x00", "\xe0"):
-                    msvcrt.getwch()
+                    if msvcrt.kbhit():
+                        msvcrt.getwch()
                     continue
-                return ch.strip()
-            time.sleep(0.05)
+                return ch
+            time.sleep(0.1)
         return ""
-    else:
-        import select
-        import sys
 
-        rlist, _, _ = select.select([sys.stdin], [], [], timeout)
-        if rlist:
-            return sys.stdin.readline().strip()
-        return ""
+    # Fallback for Linux/macOS terminals
+    try:
+        return input().strip()
+    except (EOFError, KeyboardInterrupt):
+        return "0"
 
 
 def cli_control_loop() -> None:
-    """Interactive operator menu with non-blocking 2-second auto-refresh."""
+    """Auto-refreshing operator console for monitoring and dispatching alerts."""
     while not shutdown_event.is_set():
         render_dashboard()
         print("\nPress [1], [2], or [0] > ", end="", flush=True)
-
-        try:
-            choice = _wait_for_keypress(REFRESH_INTERVAL)
-        except KeyboardInterrupt:
-            shutdown_event.set()
-            break
+        choice = _wait_for_command(AUTO_REFRESH_INTERVAL)
 
         if choice == "1":
             print("1")
