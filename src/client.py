@@ -2,9 +2,9 @@
 client.py — VigiLAN Managed Workstation Telemetry & Alert Agent.
 
 Establishes a persistent TCP control channel with the central server for node
-registration and real-time administrative alert reception (with native Windows
-top-most pop-up notifications), while streaming host resource telemetry over
-UDP every 3 seconds.
+registration, instant USB insertion security events, and real-time administrative
+alert reception (with native Windows top-most pop-up notifications), while
+streaming host resource telemetry over UDP every 3 seconds.
 """
 
 import argparse
@@ -37,6 +37,7 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 stop_event = threading.Event()
+tcp_send_lock = threading.Lock()
 
 
 def show_desktop_alert(message: str) -> None:
@@ -55,7 +56,7 @@ def show_desktop_alert(message: str) -> None:
                 ctypes.windll.user32.MessageBoxW(
                     0,
                     message,
-                    "VigiLAN — Message",
+                    "VigiLAN — Peringatan Laboratorium",
                     flags,
                 )
             except Exception:
@@ -82,12 +83,36 @@ def tcp_alert_listener(tcp_sock: socket.socket) -> None:
             break
 
 
-def udp_telemetry_sender(server_ip: str, client_id: str, log_csv: bool) -> None:
+def udp_telemetry_sender(
+    tcp_sock: socket.socket, server_ip: str, client_id: str, log_csv: bool
+) -> None:
     """Periodically sample local host metrics and transmit via UDP datagrams."""
+    prev_usb_set = set()
+
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
         while not stop_event.is_set():
             metrics = collect_system_metrics(client_id)
             raw_payload = json.dumps(metrics).encode("utf-8")
+
+            # Notify server immediately via reliable TCP if a new USB drive is plugged in
+            current_usb_set = set(metrics.get("usb_drives", []))
+            newly_inserted = sorted(current_usb_set - prev_usb_set)
+            if newly_inserted:
+                print(f"[USB DETECTED] Newly mounted removable drive(s): {', '.join(newly_inserted)}")
+                try:
+                    with tcp_send_lock:
+                        send_tcp_json(
+                            tcp_sock,
+                            {
+                                "type": "USB_EVENT",
+                                "client_id": client_id,
+                                "drives": newly_inserted,
+                            },
+                        )
+                except OSError:
+                    pass
+            prev_usb_set = current_usb_set
+
             try:
                 udp_sock.sendto(raw_payload, (server_ip, UDP_PORT))
                 if log_csv:
@@ -114,7 +139,8 @@ def run_agent(server_ip: str, client_id: str, log_csv: bool = True) -> None:
             "mac": mac_addr,
             "os": os_info,
         }
-        send_tcp_json(tcp_sock, register_payload)
+        with tcp_send_lock:
+            send_tcp_json(tcp_sock, register_payload)
 
         ack = recv_tcp_json(tcp_sock)
         if not ack or ack.get("type") != "ACK":
@@ -128,7 +154,7 @@ def run_agent(server_ip: str, client_id: str, log_csv: bool = True) -> None:
         )
         telemetry_thread = threading.Thread(
             target=udp_telemetry_sender,
-            args=(server_ip, client_id, log_csv),
+            args=(tcp_sock, server_ip, client_id, log_csv),
             daemon=True,
         )
 
