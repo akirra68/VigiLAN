@@ -35,9 +35,33 @@ Use this option when all nodes must reside within the same Layer-2 broadcast dom
 
 ## 2. Profile V2: 4-Node Switchless Deployment (1 Server + 3 Clients)
 
-When **2 USB-to-Ethernet adapters** and **3 UTP cables** are available:
-* **Star Topology (Both adapters on Server):** Add a third subnet `192.168.30.1/24` on the second USB NIC for `NODE-03` (`192.168.30.2`, targeting `--server 192.168.30.1`), or join all three server interfaces into a single `Network Bridge` at `192.168.10.1`.
-* **Hybrid Star-Chain (1 adapter on Server, 1 adapter on `NODE-01`):** Enable Windows **Bridge Connections** across `NODE-01`'s two NICs so frames from `NODE-03` (`192.168.10.4`) transparently traverse `NODE-01` to `PC-SERVER` (`192.168.10.1`).
+When **2 USB-to-Ethernet adapters** and **3 straight-through UTP cables** are available, choose either **Star 3-Client** or **Hybrid Star-Chain**:
+
+### Variant 1: Star 3-Client (Both USB-to-Ethernet Adapters on Server)
+
+#### Option A: Triple-Subnet Direct Binding (Recommended)
+
+| Host / Interface | Hostname | IPv4 Address | Subnet Mask | Agent Launch Command |
+| :--- | :--- | :--- | :--- | :--- |
+| Server (Onboard RJ45) | `PC-SERVER` | `192.168.10.1` | `255.255.255.0` | `python src/server.py` |
+| Server (USB-to-LAN #1) | `PC-SERVER` | `192.168.20.1` | `255.255.255.0` | *(handled automatically via 0.0.0.0)* |
+| Server (USB-to-LAN #2) | `PC-SERVER` | `192.168.30.1` | `255.255.255.0` | *(handled automatically via 0.0.0.0)* |
+| Workstation 1 | `NODE-01` | `192.168.10.2` | `255.255.255.0` | `python src/client.py --server 192.168.10.1 --id NODE-01` |
+| Workstation 2 | `NODE-02` | `192.168.20.2` | `255.255.255.0` | `python src/client.py --server 192.168.20.1 --id NODE-02` |
+| Workstation 3 | `NODE-03` | `192.168.30.2` | `255.255.255.0` | `python src/client.py --server 192.168.30.1 --id NODE-03` |
+
+#### Option B: Windows Layer-2 Network Bridge (Single `192.168.10.0/24` Subnet)
+Select all three Ethernet interfaces on the server in `ncpa.cpl`, click **Bridge Connections**, and assign `192.168.10.1` (`255.255.255.0`) to the **Network Bridge** adapter:
+
+| Host / Interface | Hostname | IPv4 Address | Subnet Mask | Agent Launch Command |
+| :--- | :--- | :--- | :--- | :--- |
+| Server (`Network Bridge`) | `PC-SERVER` | `192.168.10.1` | `255.255.255.0` | `python src/server.py` |
+| Workstation 1 | `NODE-01` | `192.168.10.2` | `255.255.255.0` | `python src/client.py --server 192.168.10.1 --id NODE-01` |
+| Workstation 2 | `NODE-02` | `192.168.10.3` | `255.255.255.0` | `python src/client.py --server 192.168.10.1 --id NODE-02` |
+| Workstation 3 | `NODE-03` | `192.168.10.4` | `255.255.255.0` | `python src/client.py --server 192.168.10.1 --id NODE-03` |
+
+### Variant 2: Hybrid Star-Chain (1 Adapter on Server, 1 Adapter on `NODE-01`)
+Bridge both NICs on `PC-SERVER` (`192.168.10.1/24`) and enable **Bridge Connections** across `NODE-01`'s two NICs (`192.168.10.2/24`) so frames from `NODE-03` (`192.168.10.4/24`) traverse `NODE-01` transparently to the server. All three clients target `--server 192.168.10.1` (using `.2`, `.3`, and `.4`).
 
 ---
 
