@@ -2,16 +2,23 @@
 client.py — VigiLAN Managed Workstation Telemetry & Alert Agent.
 
 Establishes a persistent TCP control channel with the central server for node
-registration and real-time administrative alert reception, while streaming
-host resource telemetry over UDP every 3 seconds.
+registration and real-time administrative alert reception (with native Windows
+top-most pop-up notifications), while streaming host resource telemetry over
+UDP every 3 seconds.
 """
 
 import argparse
+import ctypes
 import json
+import os
 import platform
 import socket
+import sys
 import threading
 import time
+
+if sys.platform == "win32":
+    import winsound
 
 from protocol import (
     TCP_PORT,
@@ -23,7 +30,38 @@ from protocol import (
 )
 from telemetry_helper import append_telemetry_csv, collect_system_metrics
 
+# Guard standard streams when launched headless via pythonw.exe on Windows
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 stop_event = threading.Event()
+
+
+def show_desktop_alert(message: str) -> None:
+    """Display a non-blocking, always-on-top native Windows alert dialog."""
+
+    def _popup_worker() -> None:
+        print("\n" + "!" * 65)
+        print(f"  [SERVER ALERT] {message}")
+        print("!" * 65 + "\n")
+
+        if sys.platform == "win32":
+            try:
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                # 0x30 (MB_ICONWARNING) | 0x40000 (MB_TOPMOST) | 0x1000 (MB_SYSTEMMODAL)
+                flags = 0x00000030 | 0x00040000 | 0x00001000
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    message,
+                    "VigiLAN — Message",
+                    flags,
+                )
+            except Exception:
+                pass
+
+    threading.Thread(target=_popup_worker, daemon=True).start()
 
 
 def tcp_alert_listener(tcp_sock: socket.socket) -> None:
@@ -36,9 +74,7 @@ def tcp_alert_listener(tcp_sock: socket.socket) -> None:
                 stop_event.set()
                 break
             if msg.get("type") == "ALERT":
-                print("\n" + "!" * 65)
-                print(f"  [SERVER ALERT] {msg.get('message', '')}")
-                print("!" * 65 + "\n")
+                show_desktop_alert(msg.get("message", ""))
         except (ConnectionResetError, OSError, ValueError):
             if not stop_event.is_set():
                 print("\n[ERROR] Lost TCP connection to monitoring server.")
