@@ -2,12 +2,15 @@
 telemetry_helper.py — VigiLAN Host System Metrics Collector & CSV Audit Logger.
 
 Extracts real-time CPU, memory, network throughput, active TCP socket count,
-and running user-space processes using `psutil`, and persists records to CSV.
+and foreground user-space GUI applications using `psutil` and Win32 APIs,
+then persists telemetry records to a structured CSV audit log.
 """
 
 import csv
+import ctypes
 import os
 import time
+from ctypes import wintypes
 from datetime import datetime
 from typing import Any, Dict, List, Tuple
 
@@ -27,6 +30,17 @@ CSV_HEADERS = [
     "active_apps",
 ]
 
+# Built-in Windows shell/overlay executables that should not be reported as user apps
+WINDOWS_SHELL_EXCLUSIONS = {
+    "TextInputHost.exe",
+    "ShellExperienceHost.exe",
+    "StartMenuExperienceHost.exe",
+    "SearchHost.exe",
+    "SystemSettings.exe",
+    "LockApp.exe",
+    "Widgets.exe",
+}
+
 # State cache for calculating delta network throughput (kbps)
 _prev_net_counters: Tuple[float, int, int] = (
     time.time(),
@@ -35,12 +49,69 @@ _prev_net_counters: Tuple[float, int, int] = (
 )
 
 
+def get_visible_user_apps(limit: int = 5) -> List[str]:
+    """Enumerate visible top-level GUI windows to identify active user applications."""
+    if os.name != "nt":
+        # Fallback for Linux/macOS environments
+        apps: List[str] = []
+        for proc in psutil.process_iter(["name"]):
+            try:
+                name = proc.info.get("name")
+                if name and name not in apps:
+                    apps.append(name)
+                if len(apps) >= limit:
+                    break
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return apps
+
+    user32 = ctypes.windll.user32
+    visible_apps: List[str] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def enum_callback(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+
+        title_len = user32.GetWindowTextLengthW(hwnd)
+        if title_len == 0:
+            return True
+
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return True
+
+        try:
+            proc_name = psutil.Process(pid.value).name()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            return True
+
+        if proc_name in WINDOWS_SHELL_EXCLUSIONS:
+            return True
+
+        # Resolve UWP / Microsoft Store app window titles (e.g., WhatsApp)
+        if proc_name == "ApplicationFrameHost.exe":
+            title_buf = ctypes.create_unicode_buffer(title_len + 1)
+            user32.GetWindowTextW(hwnd, title_buf, title_len + 1)
+            label = f"{title_buf.value} (UWP)" if title_buf.value else proc_name
+        else:
+            label = proc_name
+
+        if label not in visible_apps:
+            visible_apps.append(label)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(enum_callback), 0)
+    return visible_apps[:limit]
+
+
 def collect_system_metrics(client_id: str) -> Dict[str, Any]:
     """Sample current workstation performance metrics and return a telemetry dict.
 
     TODO (Module Owner - Telemetry & Data Logging):
-    1. Refine `top_apps` filtering to exclude background Windows/system daemons
-       and return the top 5 user-facing applications sorted by memory/CPU usage.
+    1. Refine `WINDOWS_SHELL_EXCLUSIONS` if additional system overlays appear during
+       testing, and optionally prioritize apps by memory/CPU usage.
     2. Verify network delta throughput calculation (`up_kbps`, `down_kbps`) across
        multiple intervals so spikes on first sample are smoothed accurately.
     """
@@ -69,18 +140,8 @@ def collect_system_metrics(client_id: str) -> Dict[str, Any]:
     except (psutil.AccessDenied, psutil.NoSuchProcess):
         established_count = -1
 
-    # 4. Collect running process names safely (handling SYSTEM AccessDenied)
-    # TODO: Enhance filtering/sorting of active user applications
-    seen_apps: List[str] = []
-    for proc in psutil.process_iter(["name"]):
-        try:
-            proc_name = proc.info.get("name")
-            if proc_name and proc_name not in seen_apps:
-                seen_apps.append(proc_name)
-            if len(seen_apps) >= 5:
-                break
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            continue
+    # 4. Collect foreground user-space GUI applications
+    seen_apps = get_visible_user_apps(limit=5)
 
     return {
         "type": "TELEMETRY",
