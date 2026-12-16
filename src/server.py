@@ -6,6 +6,7 @@ and alert dispatch), a connectionless UDP telemetry listener, an automated
 heartbeat watchdog thread, and an auto-refreshing CLI management console.
 """
 
+import ctypes
 import json
 import os
 import socket
@@ -14,7 +15,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
-from typing import Any, Deque, Dict, List
+from typing import Any, Deque, Dict, List, Tuple
 
 if sys.platform == "win32":
     import msvcrt
@@ -31,9 +32,35 @@ from protocol import (
 
 HOST_BIND = "0.0.0.0"
 AUTO_REFRESH_INTERVAL = 2.0
-TABLE_WIDTH = 124
-APPS_COL_INDENT = 86
+TABLE_WIDTH = 126
+APPS_COL_INDENT = 88
 MAX_TERMINAL_APPS = 5
+RESOURCE_WARN_THRESHOLD = 85.0
+
+ANSI_RESET = "\033[0m"
+ANSI_GREEN = "\033[92m"
+ANSI_RED = "\033[91m"
+ANSI_RED_BOLD = "\033[1;91m"
+ANSI_YELLOW_BOLD = "\033[1;93m"
+
+
+def _init_windows_vt() -> bool:
+    """Enable Windows Virtual Terminal Processing for ANSI color output."""
+    if sys.platform != "win32":
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return bool(os.environ.get("WT_SESSION") or os.environ.get("TERM_PROGRAM"))
+        # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:
+        return False
+
+
+_VT_ENABLED = _init_windows_vt()
 
 # Shared state registry protected by `registry_lock`
 clients_registry: Dict[str, Dict[str, Any]] = {}
@@ -213,78 +240,197 @@ def _format_right_cell(label: str) -> str:
     return label
 
 
-def render_dashboard() -> None:
-    """Render a compact, auto-refreshing CLI telemetry table with 1 item per row.
+def _color_enabled() -> bool:
+    """Return True when stdout is an interactive terminal that supports ANSI colors."""
+    return _VT_ENABLED and not os.environ.get("NO_COLOR") and sys.stdout.isatty()
 
-    TODO (Module Owner - Server UI & QA):
-    - Add summary counters in the header/footer (e.g. Total Online vs Offline nodes).
-    - Add visual warning markers when CPU/RAM exceeds 85%.
-    """
+
+def _style(text: str, ansi_code: str, use_color: bool) -> str:
+    """Wrap pre-padded text in ANSI escape codes when terminal colors are active."""
+    if not use_color:
+        return text
+    return f"{ansi_code}{text}{ANSI_RESET}"
+
+
+def _format_metric_cell(
+    value: float, threshold: float = RESOURCE_WARN_THRESHOLD
+) -> Tuple[str, bool]:
+    """Format a CPU/RAM percentage into a 7-char cell with '!' if over threshold."""
+    exceeded = value > threshold
+    marker = "!" if exceeded else " "
+    return f"{value:>5.1f}%{marker}", exceeded
+
+
+def _build_load_warning(
+    cpu: float, ram: float, threshold: float = RESOURCE_WARN_THRESHOLD
+) -> str:
+    """Build a visual warning badge when CPU or RAM exceeds the threshold."""
+    breached: List[str] = []
+    limit_int = int(threshold)
+    if cpu > threshold:
+        breached.append(f"CPU >{limit_int}%")
+    if ram > threshold:
+        breached.append(f"RAM >{limit_int}%")
+    if not breached:
+        return ""
+    return f"[!] HIGH LOAD: {', '.join(breached)}"
+
+
+def _compute_fleet_summary(
+    nodes: List[Tuple[str, Dict[str, Any]]],
+    threshold: float = RESOURCE_WARN_THRESHOLD,
+) -> Dict[str, int]:
+    """Compute aggregate online, offline, and high-load counts across all nodes."""
+    total = len(nodes)
+    online = 0
+    high_load = 0
+    for _, info in nodes:
+        if info.get("status") == "ONLINE":
+            online += 1
+            cpu = float(info.get("cpu") or 0.0)
+            ram = float(info.get("ram") or 0.0)
+            if cpu > threshold or ram > threshold:
+                high_load += 1
+    return {
+        "total": total,
+        "online": online,
+        "offline": total - online,
+        "high_load": high_load,
+    }
+
+
+def render_dashboard() -> None:
+    """Render a compact, auto-refreshing CLI telemetry table with summary & alerts."""
     os.system("cls" if os.name == "nt" else "clear")
     now_dt = datetime.now()
     now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     now_epoch = time.time()
+    use_color = _color_enabled()
+    threshold_int = int(RESOURCE_WARN_THRESHOLD)
+
+    with registry_lock:
+        sorted_nodes = [
+            (
+                cid,
+                {
+                    **info,
+                    "apps": list(info.get("apps") or []),
+                    "usb_drives": list(info.get("usb_drives") or []),
+                },
+            )
+            for cid, info in sorted(clients_registry.items())
+        ]
+        recent_usb = list(security_events)
+
+    summary = _compute_fleet_summary(sorted_nodes)
+    online_label = _style(f"ONLINE: {summary['online']}", ANSI_GREEN, use_color)
+    offline_label = (
+        _style(f"OFFLINE: {summary['offline']}", ANSI_RED, use_color)
+        if summary["offline"] > 0
+        else f"OFFLINE: {summary['offline']}"
+    )
+    high_load_text = f"High Load (>{threshold_int}%): {summary['high_load']}"
+    if summary["high_load"] > 0:
+        high_load_label = _style(f"{high_load_text} [!]", ANSI_RED_BOLD, use_color)
+    else:
+        high_load_label = high_load_text
+    usb_count_text = f"USB Alerts: {len(recent_usb)}"
+    usb_label = (
+        _style(usb_count_text, ANSI_YELLOW_BOLD, use_color)
+        if recent_usb
+        else usb_count_text
+    )
 
     print("=" * TABLE_WIDTH)
     print(
         f"  VigiLAN CENTRAL MONITOR  |  TCP:{TCP_PORT} UDP:{UDP_PORT}  |  "
         f"Snapshot: {now_str} (Auto-Refresh {int(AUTO_REFRESH_INTERVAL)}s)"
     )
+    print(
+        f"  Nodes: {summary['total']} Total  |  {online_label}  |  "
+        f"{offline_label}  |  {high_load_label}  |  {usb_label}"
+    )
     print("=" * TABLE_WIDTH)
     header = (
         f"{'NODE ID':<12} {'IP ADDRESS':<15} {'STATUS':<17} "
-        f"{'CPU%':>6} {'RAM%':>6} {'TCP':>4} {'UP/DN (kbps)':>14} {'AGE':>4} "
+        f"{'CPU% ':>7} {'RAM% ':>7} {'TCP':>4} {'UP/DN (kbps)':>14} {'AGE':>4} "
         f"{'ACTIVE APPS'}"
     )
     print(header)
     print("-" * TABLE_WIDTH)
 
-    with registry_lock:
-        if not clients_registry:
-            print("  [Waiting for workstation agents to register...]")
-        else:
-            sorted_nodes = sorted(clients_registry.items())
-            for idx, (cid, info) in enumerate(sorted_nodes):
-                net_str = f"{info.get('up_kbps', 0):.1f}/{info.get('down_kbps', 0):.1f}"
-                age_sec = max(int(now_epoch - info.get("last_seen", now_epoch)), 0)
-                age_str = f"{age_sec}s"
-                tcp_est = info.get("established", 0)
-                mac_label = f"MAC: {info.get('mac', 'N/A')}"
+    if not sorted_nodes:
+        print("  [Waiting for workstation agents to register...]")
+    else:
+        for idx, (cid, info) in enumerate(sorted_nodes):
+            status_raw = str(info.get("status", "-"))
+            is_online = status_raw == "ONLINE"
+            status_padded = f"{status_raw:<17}"
+            if is_online:
+                status_cell = _style(status_padded, ANSI_GREEN, use_color)
+            elif status_raw.startswith("OFFLINE"):
+                status_cell = _style(status_padded, ANSI_RED, use_color)
+            else:
+                status_cell = status_padded
 
-                # Place attached removable USB drives first so they are immediately visible
-                usb_items = [f"[{u}]" for u in info.get("usb_drives", [])]
-                app_items = info.get("apps", [])[:MAX_TERMINAL_APPS]
-                right_items: List[str] = usb_items + app_items
+            cpu_val = float(info.get("cpu") or 0.0)
+            ram_val = float(info.get("ram") or 0.0)
+            if is_online:
+                cpu_plain, cpu_warn = _format_metric_cell(cpu_val)
+                ram_plain, ram_warn = _format_metric_cell(ram_val)
+                warn_badge = _build_load_warning(cpu_val, ram_val)
+            else:
+                cpu_plain, cpu_warn = f"{cpu_val:>5.1f}% ", False
+                ram_plain, ram_warn = f"{ram_val:>5.1f}% ", False
+                warn_badge = ""
+            cpu_cell = _style(cpu_plain, ANSI_RED_BOLD, use_color) if cpu_warn else cpu_plain
+            ram_cell = _style(ram_plain, ANSI_RED_BOLD, use_color) if ram_warn else ram_plain
 
-                first_right = _format_right_cell(right_items[0]) if right_items else "-"
-                second_right = _format_right_cell(right_items[1]) if len(right_items) > 1 else ""
+            net_str = f"{info.get('up_kbps', 0):.1f}/{info.get('down_kbps', 0):.1f}"
+            age_sec = max(int(now_epoch - info.get("last_seen", now_epoch)), 0)
+            age_str = f"{age_sec}s"
+            tcp_est = info.get("established", 0)
+            mac_label = f"MAC: {info.get('mac', 'N/A')}"
 
-                # Row 1: Primary node telemetry + first USB/app item
-                print(
-                    f"{cid:<12} {info.get('ip', '-'):<15} {info.get('status', '-'):<17} "
-                    f"{info.get('cpu', 0):>5.1f}% {info.get('ram', 0):>5.1f}% "
-                    f"{tcp_est:>4} {net_str:>14} {age_str:>4} {first_right}"
-                )
+            # Place attached removable USB drives first so they are immediately visible
+            usb_items = [f"[{u}]" for u in info.get("usb_drives", [])]
+            app_items = info.get("apps", [])[:MAX_TERMINAL_APPS]
+            right_items: List[str] = usb_items + app_items
 
-                # Row 2: MAC address aligned on the left + second USB/app item on the right
+            first_right = _format_right_cell(right_items[0]) if right_items else "-"
+            second_right = _format_right_cell(right_items[1]) if len(right_items) > 1 else ""
+
+            # Row 1: Primary node telemetry + first USB/app item
+            print(
+                f"{cid:<12} {info.get('ip', '-'):<15} {status_cell} "
+                f"{cpu_cell} {ram_cell} "
+                f"{tcp_est:>4} {net_str:>14} {age_str:>4} {first_right}"
+            )
+
+            # Row 2: MAC address + threshold warning badge on left, second item on right
+            if warn_badge:
+                left_plain_len = len(mac_label) + 2 + len(warn_badge)
+                pad = " " * max(APPS_COL_INDENT - left_plain_len, 1)
+                badge_styled = _style(warn_badge, ANSI_RED_BOLD, use_color)
+                print(f"{mac_label}  {badge_styled}{pad}{second_right}")
+            else:
                 print(f"{mac_label:<{APPS_COL_INDENT}}{second_right}")
 
-                # Row 3+: Remaining active apps vertically (1 item per row)
-                for extra_item in right_items[2:]:
-                    print(f"{' ' * APPS_COL_INDENT}{_format_right_cell(extra_item)}")
+            # Row 3+: Remaining active apps vertically (1 item per row)
+            for extra_item in right_items[2:]:
+                print(f"{' ' * APPS_COL_INDENT}{_format_right_cell(extra_item)}")
 
-                if idx < len(sorted_nodes) - 1:
-                    print("-" * TABLE_WIDTH)
-
-        recent_usb = list(security_events)
+            if idx < len(sorted_nodes) - 1:
+                print("-" * TABLE_WIDTH)
 
     print("=" * TABLE_WIDTH)
     if recent_usb:
-        print("  [USB SECURITY LOG]")
+        print(_style("  [USB SECURITY LOG]", ANSI_YELLOW_BOLD, use_color))
         for ev in recent_usb:
             print(f"   * {ev}")
         print("-" * TABLE_WIDTH)
 
+    print(f"Legend  : [!] CPU/RAM exceeds {threshold_int}% threshold")
     print("Commands: [1] Broadcast Alert | [2] Unicast Alert | [0] Exit")
 
 
