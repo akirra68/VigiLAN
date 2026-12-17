@@ -29,6 +29,7 @@ from protocol import (
     recv_tcp_json,
     send_tcp_json,
 )
+from telemetry_helper import append_telemetry_csv
 
 HOST_BIND = "0.0.0.0"
 AUTO_REFRESH_INTERVAL = 2.0
@@ -187,6 +188,11 @@ def udp_telemetry_loop() -> None:
                     entry["established"] = payload.get("established", 0)
                     entry["apps"] = payload.get("apps", [])
                     entry["usb_drives"] = payload.get("usb_drives", [])
+
+                try:
+                    append_telemetry_csv(payload, mode="server")
+                except OSError:
+                    pass
             except (socket.timeout, json.JSONDecodeError, UnicodeDecodeError):
                 continue
 

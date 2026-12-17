@@ -1,9 +1,9 @@
-"""Host telemetry sampling and CSV audit logging for VigiLAN agents.
+"""Host telemetry sampling and CSV audit logging for VigiLAN agents and servers.
 
 Collects workstation CPU, memory, network throughput, established TCP
 connections, visible top-level user applications (including active browser tab
 titles), and mounted removable USB drives through ``psutil`` and Win32 APIs,
-then persists each snapshot to ``logs/lab_telemetry_log.csv``.
+then persists each snapshot to CSV in client or server mode.
 
 Implementation Notes:
     CPU Sampling:
@@ -26,10 +26,14 @@ Implementation Notes:
         and Win32 ``GetDriveTypeW`` / ``GetVolumeInformationW`` to report
         removable drives (``DRIVE_REMOVABLE``) with volume labels.
     CSV Persistence:
-        ``append_telemetry_csv`` serializes writes under ``_csv_lock``,
-        creates missing parent directories, rotates existing files with an
-        outdated header schema to ``*_legacy.csv``, writes ``CSV_HEADERS``
-        only for new or empty files, and encodes list fields with ``; ``.
+        ``append_telemetry_csv`` supports two modes when ``filepath`` is not
+        explicitly provided: ``client`` writes locally to
+        ``logs/lab_telemetry_log.csv`` and ``server`` writes per-client logs
+        to ``logs/client/<client_id>_log.csv`` with sanitized filenames via
+        ``get_client_log_path``. Writes are serialized under ``_csv_lock``,
+        missing parent directories are created on demand, outdated schemas
+        rotate to ``*_legacy.csv``, ``CSV_HEADERS`` is written once per new
+        or empty file, and list fields are joined with ``; ``.
 """
 
 from collections import defaultdict
@@ -39,6 +43,7 @@ from ctypes import wintypes
 from datetime import datetime
 import getpass
 import os
+import re
 import sys
 import threading
 import time
@@ -48,6 +53,7 @@ import psutil
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_LOG_PATH = os.path.join(BASE_DIR, "logs", "lab_telemetry_log.csv")
+CLIENT_LOGS_DIR = os.path.join(BASE_DIR, "logs", "client")
 TOP_APPS_LIMIT = 5
 MIN_NET_SAMPLE_INTERVAL = 0.5
 
@@ -318,9 +324,27 @@ def collect_system_metrics(client_id: str) -> Dict[str, Any]:
     }
 
 
+def get_client_log_path(
+    client_id: str, base_dir: str = CLIENT_LOGS_DIR
+) -> str:
+    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", str(client_id).strip()).strip("._")
+    safe_name = sanitized or "UNKNOWN"
+    return os.path.join(base_dir, f"{safe_name}_log.csv")
+
+
 def append_telemetry_csv(
-    telemetry: Dict[str, Any], filepath: str = DEFAULT_LOG_PATH
+    telemetry: Dict[str, Any],
+    filepath: Optional[str] = None,
+    mode: str = "client",
 ) -> None:
+    if filepath is None:
+        if mode == "client":
+            filepath = DEFAULT_LOG_PATH
+        elif mode == "server":
+            filepath = get_client_log_path(telemetry.get("client_id", "UNKNOWN"))
+        else:
+            raise ValueError(f"Unsupported CSV logging mode: {mode!r}")
+
     parent_dir = os.path.dirname(filepath)
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
