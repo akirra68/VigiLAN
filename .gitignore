@@ -15,6 +15,7 @@ env/
 
 # Runtime telemetry CSV logs & packet captures
 logs/*.csv
+logs/**/*.csv
 *.pcap
 *.pcapng
 

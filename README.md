@@ -104,7 +104,10 @@ Test the entire system locally on a single machine using `127.0.0.1` across two 
   ```bash
   python src/client.py --server 127.0.0.1 --id NODE-01
   ```
-* **Local CSV Audit Log:** Every 3-second telemetry sample is automatically appended to `logs/lab_telemetry_log.csv` (`timestamp, client_id, cpu_percent, ram_percent, up_kbps, down_kbps, established_tcp, active_apps, usb_drives`). Existing logs with an older column schema are rotated automatically to `*_legacy.csv`. Pass `--no-csv` to disable local CSV logging.
+* **CSV Audit Logging (Dual Mode):**
+  * **Client mode (local):** `src/client.py` appends every 3-second sample to `logs/lab_telemetry_log.csv` (pass `--no-csv` to disable).
+  * **Server mode (per-client):** `src/server.py` automatically archives incoming client telemetry to `logs/client/<client_id>_log.csv` (e.g., `logs/client/NODE-01_log.csv`, `logs/client/NODE-02_log.csv`).
+  * Both modes write the same 9-column schema (`timestamp, client_id, cpu_percent, ram_percent, up_kbps, down_kbps, established_tcp, active_apps, usb_drives`) and rotate outdated schemas to `*_legacy.csv`.
 
 ### 3. Production / Headless Background Mode (Windows)
 To run the client agent silently in the background without keeping a visible console window open on managed workstations, launch it using `pythonw.exe`:
